@@ -1,0 +1,224 @@
+#include <Arduino.h>
+#include <NimBLEDevice.h>
+
+// MOTOR PINS
+#define ENA 26
+#define IN1 13
+#define IN2 14
+
+#define ENB 32
+#define IN3 12
+#define IN4 33
+
+// STATUS LED (built-in)
+#define LED_PIN 2
+#define LED_BLINK_MS 50
+
+// BLUETOOTH UUID
+#define SERVICE_UUID "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
+#define RX_UUID      "6e400002-b5a3-f393-e0a9-e50e24dcca9e"
+
+#define PWM_FREQ 1000
+#define PWM_RES 8
+
+String usbBuffer = "";
+String bleBuffer = "";
+NimBLECharacteristic* rxChar = nullptr;
+
+int driveSpeed = 200;              // used by letter commands, 1-9 changes it
+unsigned long ledOffAt = 0;
+bool ledOn = false;
+
+// LED
+void blinkLed() {
+  digitalWrite(LED_PIN, HIGH);
+  ledOn = true;
+  ledOffAt = millis() + LED_BLINK_MS;
+}
+
+void updateLed() {
+  if (ledOn && (long)(millis() - ledOffAt) >= 0) {
+    digitalWrite(LED_PIN, LOW);
+    ledOn = false;
+  }
+}
+
+// MOTOR CONTROL
+void motorLeft(int speed) {
+  speed = constrain(speed, -255, 255);
+  digitalWrite(IN1, speed > 0);
+  digitalWrite(IN2, speed < 0);
+  ledcWrite(ENA, abs(speed));
+}
+
+void motorRight(int speed) {
+  speed = constrain(speed, -255, 255);
+  digitalWrite(IN3, speed > 0);
+  digitalWrite(IN4, speed < 0);
+  ledcWrite(ENB, abs(speed));
+}
+
+void moveRobot(int left, int right) {
+  motorLeft(left);
+  motorRight(right);
+}
+
+void stopRobot() {
+  moveRobot(0, 0);
+}
+
+// LETTER COMMANDS
+// W = both forward        S = both back
+// A = right motor forward D = right motor back
+// Q = left motor forward  E = left motor back
+// Space or X = stop
+void letterCommand(char c) {
+  int sp = driveSpeed;
+  switch (c) {
+    case 'W': moveRobot( sp,  sp); break;
+    case 'S': moveRobot(-sp, -sp); break;
+    case 'A': moveRobot(  0,  sp); break;
+    case 'D': moveRobot(  0, -sp); break;
+    case 'Q': moveRobot( sp,   0); break;
+    case 'E': moveRobot(-sp,   0); break;
+    case ' ':
+    case 'X': stopRobot(); break;
+    default:
+      if (c >= '1' && c <= '9') driveSpeed = (c - '0') * 255 / 9;
+      return;
+  }
+  Serial.printf("CMD=%c\n", c);
+}
+
+// PROCESS ONE LINE
+void processCommand(String cmd) {
+  cmd.trim();
+  if (cmd.length() == 0) return;
+
+  blinkLed();
+
+  // single letter command
+  if (cmd.length() == 1) {
+    letterCommand(toupper(cmd[0]));
+    return;
+  }
+
+  // DRV:<left>:<right>:<time>
+  if (!cmd.startsWith("DRV:")) return;
+
+  int first = cmd.indexOf(':');
+  int second = cmd.indexOf(':', first + 1);
+  int third = cmd.indexOf(':', second + 1);
+
+  if (first < 0 || second < 0 || third < 0) return;
+
+  int left = cmd.substring(first + 1, second).toInt();
+  int right = cmd.substring(second + 1, third).toInt();
+
+  moveRobot(constrain(left, -255, 255), constrain(right, -255, 255));
+  Serial.printf("LEFT=%d RIGHT=%d\n", left, right);
+}
+
+// FEED ONE CHARACTER INTO A LINE BUFFER
+void feedChar(String &buf, char c) {
+  if (c == '\n') {
+    processCommand(buf);
+    buf = "";
+  } else if (c != '\r') {
+    buf += c;
+  }
+  if (buf.length() > 80) buf = "";
+}
+
+// USB INPUT
+void readUSB() {
+  while (Serial.available()) {
+    feedChar(usbBuffer, (char)Serial.read());
+  }
+}
+
+// BLE INPUT (polled)
+void readBLE() {
+  if (!rxChar) return;
+
+  NimBLEAttValue value = rxChar->getValue();
+  size_t len = value.size();
+  if (len == 0) return;
+
+  const char* data = value.c_str();
+  String chunk;
+  for (size_t i = 0; i < len; i++) chunk += data[i];
+
+  rxChar->setValue((const uint8_t*)"", 0);  // clear so the next write is detected
+
+  for (size_t i = 0; i < chunk.length(); i++) {
+    feedChar(bleBuffer, chunk[i]);
+  }
+}
+
+// BLE SERVER CALLBACKS
+class ServerCallbacks : public NimBLEServerCallbacks {
+  void onDisconnect(NimBLEServer* server,
+                    NimBLEConnInfo& info,
+                    int reason) override {
+    stopRobot();
+    bleBuffer = "";
+    NimBLEDevice::startAdvertising();
+    Serial.println("BLE DISCONNECTED");
+  }
+};
+
+ServerCallbacks serverCallbacks;
+
+// BLE SETUP
+void setupBLE() {
+  NimBLEDevice::init("ESP32-Car");
+
+  NimBLEServer* server = NimBLEDevice::createServer();
+  server->setCallbacks(serverCallbacks);
+
+  NimBLEService* service = server->createService(SERVICE_UUID);
+
+  rxChar = service->createCharacteristic(
+    RX_UUID,
+    NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR
+  );
+
+  service->start();
+
+  NimBLEAdvertising* advertising = NimBLEDevice::getAdvertising();
+  advertising->addServiceUUID(SERVICE_UUID);
+  advertising->start();
+
+  Serial.println("BLUETOOTH READY");
+}
+
+// SETUP
+void setup() {
+  Serial.begin(115200);
+
+  pinMode(LED_PIN, OUTPUT);
+  digitalWrite(LED_PIN, LOW);
+
+  pinMode(IN1, OUTPUT);
+  pinMode(IN2, OUTPUT);
+  pinMode(IN3, OUTPUT);
+  pinMode(IN4, OUTPUT);
+
+  ledcAttach(ENA, PWM_FREQ, PWM_RES);
+  ledcAttach(ENB, PWM_FREQ, PWM_RES);
+
+  stopRobot();
+
+  Serial.println("ESP32 ROBOT STARTING");
+  setupBLE();
+  Serial.println("ROBOT READY");
+}
+
+// MAIN LOOP
+void loop() {
+  readUSB();
+  readBLE();
+  updateLed();
+  delay(2);
+}
