@@ -231,11 +231,23 @@
 You are cheerful, curious and a little playful, like a helpful pet that can talk.
 Keep spoken replies short and natural: one or two sentences, no lists, no emojis, no markdown.`;
 
-  const KEYS_URL = "https://raw.githubusercontent.com/hillshighrobotics-glitch/dudetntatalbic/main/apis.json";   // keys are loaded from here when the page opens
-  const KEY_FIELDS = ["geminiKeys", "sarvamKey", "picoKey", "fishKeys"];
-  const DEFAULT_GEMINI_KEY = "";
-  const DEFAULT_SARVAM_KEY = "";
-  const DEFAULT_PICOVOICE_KEY = "";   // <-- paste your free Picovoice AccessKey here (console.picovoice.ai), then the on-device wake word turns on by itself
+  // =====================================================================
+  //  HARDCODED API KEYS  -  paste your keys between the quotes.
+  //  - Several keys for one service: put one per line using \n between them,
+  //    e.g. "key1\nkey2\nkey3"
+  //  - A key filled in here ALWAYS wins over whatever is saved in the settings panel.
+  //  - Leave a key as "" to keep using the settings panel for that service.
+  // =====================================================================
+  const HARDCODED_KEYS = {
+    gemini:    "AQ.Ab8RN6JQULBdDMwRVh5XEv0U9umDWfzlkUnFh3YNLpeBjplLPQ",   // Gemini (aistudio.google.com), also used by the Live mic
+    fish:      "",                                                          // Fish Audio voice keys (leave "" if they live on the worker)
+    sarvam:    "sk_rye6mbts_RNE7w9MfnxfKHnxRktGZJCuv",                      // Sarvam speech-to-text
+    picovoice: ""                                                           // Picovoice AccessKey (console.picovoice.ai) for the on-device wake word
+  };
+  const DEFAULT_GEMINI_KEY = HARDCODED_KEYS.gemini;
+  const DEFAULT_SARVAM_KEY = HARDCODED_KEYS.sarvam;
+  const DEFAULT_PICOVOICE_KEY = HARDCODED_KEYS.picovoice;
+  const DEFAULT_FISH_KEY = HARDCODED_KEYS.fish;
   const PORC_LIBS = ["https://cdn.jsdelivr.net/npm/@picovoice/web-voice-processor@4.0.10/dist/iife/index.js", "https://cdn.jsdelivr.net/npm/@picovoice/porcupine-web@4.0.1/dist/iife/index.min.js"];
   const PORC_MODEL_URL = "https://raw.githubusercontent.com/Picovoice/porcupine/v4.0/lib/common/porcupine_params.pv";   // ~1 MB, downloaded once then cached by the browser
   const PORC_WORDS = ["Jarvis", "Computer", "Porcupine", "Bumblebee", "Terminator", "Alexa", "Americano", "Blueberry", "Grapefruit", "Grasshopper", "Hey Google", "Hey Siri", "Okay Google", "Picovoice"];
@@ -260,8 +272,7 @@ Keep spoken replies short and natural: one or two sentences, no lists, no emojis
     { k: "geminiMaxTokens", label: "Max reply length (tokens)", type: "number", min: 64, max: 8192, step: 64, def: 1024 },
     { k: "geminiBase", label: "Gemini server", type: "text", def: "https://generativelanguage.googleapis.com", mono: true },
     { custom: `<div class="btns"><button class="pill soft" id="findModels">Find my models</button><button class="pill soft" id="testAI">Test AI</button></div>
-               <div class="status" id="aiStatus">No answers yet.</div>` },    { custom: `<div class="btns"><button class="pill soft" id="reloadKeys">Reload keys from GitHub</button></div>
-               <div class="status" id="keysStatus">Keys load from GitHub when the page opens.</div>` },
+               <div class="status" id="aiStatus">No answers yet.</div>` },
     { k: "cfUrl", label: "Cloudflare chat URL", help: "your backup AI worker", type: "text", def: "https://myaicooks.arnavbansal252.workers.dev/v1/chat", mono: true, legacy: "api" },
     { k: "freeUrl", label: "Free.ai chat URL", help: "third AI in the priority list", type: "text", def: "https://api.free.ai/v1/chat/", mono: true },
     { k: "freeModel", label: "Free.ai model", type: "text", def: "qwen7b", list: "freeModelList", mono: true },
@@ -285,7 +296,7 @@ Keep spoken replies short and natural: one or two sentences, no lists, no emojis
     { section: "Voice" },
     { k: "tts", label: "Voice engine", type: "select", def: "fish", options: [["fish", "Fish Audio"], ["browser", "Browser voice"]] },
     { k: "fishProxy", label: "Fish proxy URL", help: "your Cloudflare worker", type: "text", def: "https://ourcors.hillshighrobotics.workers.dev", mono: true },
-    { k: "fishKeys", label: "Fish API keys", help: "one per line, rotated. Leave empty if the keys are on the worker (FISH_KEYS)", type: "keys", def: "" },
+    { k: "fishKeys", label: "Fish API keys", help: "one per line, rotated. Leave empty if the keys are on the worker (FISH_KEYS)", type: "keys", def: DEFAULT_FISH_KEY },
     { k: "fishVoice", label: "Fish voice (URL or ID)", type: "text", def: "c2623f0c075b4492ac367989aee1576f", mono: true },
     { k: "fishModel2", label: "Fish model", help: "s2.1-pro-free works on free accounts", type: "text", def: "s2.1-pro-free", list: "fishModelList", mono: true },
     { k: "fishAutoModel", label: "If the model fails, try free ones", type: "toggle", def: true },
@@ -408,12 +419,12 @@ Keep spoken replies short and natural: one or two sentences, no lists, no emojis
     if (v === undefined && f.legacy) v = store.get(f.legacy, undefined);
     S[f.k] = v === undefined ? f.def : v;
   }
-  if (!String(S.geminiKeys || "").trim()) S.geminiKeys = DEFAULT_GEMINI_KEY;
-  if (!String(S.sarvamKey || "").trim()) S.sarvamKey = DEFAULT_SARVAM_KEY;
-  if (!String(S.picoKey || "").trim()) S.picoKey = DEFAULT_PICOVOICE_KEY;
+  // hardcoded keys (see HARDCODED_KEYS at the top) override saved settings; empty ones fall back to the settings panel
+  for (const [setting, hard] of [["geminiKeys", HARDCODED_KEYS.gemini], ["fishKeys", HARDCODED_KEYS.fish], ["sarvamKey", HARDCODED_KEYS.sarvam], ["picoKey", HARDCODED_KEYS.picovoice]]) {
+    if (String(hard || "").trim()) S[setting] = hard;
+  }
   if (S.robotName === "Buddy") { S.robotName = "Sparky"; store.set("robotName", "Sparky"); }   // old default name -> Sparky
-  { const c = store.get("remoteKeysCache", null); if (c && typeof c === "object") for (const k of KEY_FIELDS) if (c[k]) S[k] = c[k]; }   // last keys loaded from GitHub
-    const HOOKS = {};   // key -> function run after that setting changes
+  const HOOKS = {};   // key -> function run after that setting changes
 
   // Gemini Live mode state (declared early because many functions check liveOn)
   let liveOn = false, liveReady = false, liveWs = null, liveTries = 0, liveKeyI = 0;
@@ -1642,8 +1653,7 @@ class SarvamRecognition {
     });
   }
   async _transcribe(wav) {
-    const key = listOf(S.sarvamKey)[0];
-    if (!key) throw new Error("no Sarvam key yet (check apis.json or settings)");
+    const key = listOf(S.sarvamKey)[0] || DEFAULT_SARVAM_KEY;
     const base = String(S.sarvamBase || "https://api.sarvam.ai").trim().replace(/\/+$/, "");
     const form = new FormData();
     form.append("file", new Blob([wav], { type: "audio/wav" }), "speech.wav");
@@ -2796,8 +2806,6 @@ If it was not for you, reply with exactly {"action":"ignore"} and nothing else. 
 
   function wireCustomControls() {
     wireMemoryControls();
-    if (keysMsg) setStatus("keysStatus", keysMsg[0], keysMsg[1]);
-    $("reloadKeys").addEventListener("click", () => loadRemoteKeys());
     if (porcMsg) setStatus("picoStatus", porcMsg[0], porcMsg[1]);
     $("usbBtn").addEventListener("click", connectUSB);
     $("bleBtn").addEventListener("click", connectBLE);
@@ -3341,53 +3349,6 @@ Use the remember tool to save lasting facts worth keeping (the person's name, pr
   }
   syncWakeEngine();
   setTimeout(() => setExpression("happy", 1800), 500);
-    // =====================================================================
-  //  API keys come from apis.json on GitHub (KEYS_URL). Accepted names (any capitalisation):
-  //  geminiKeys, sarvamKey, picoKey, fishKeys. A value can be a string or a list of strings.
-  //  The last good download is kept in localStorage so the robot still works offline.
-  // =====================================================================
-  let keysMsg = null;
-  function keysStatus(text, kind) { keysMsg = [text, kind]; setStatus("keysStatus", text, kind); }
-  function normalizeRemoteKeys(data) {
-    const out = {};
-    if (!data || typeof data !== "object") return out;
-    for (const [name, val] of Object.entries(data)) {
-      const n = name.toLowerCase().replace(/[^a-z]/g, "");
-      const m = n.match(/^(gemini|sarvam|pico|picovoice|fish)(api)?(accesskey|keys?)?$/);
-      if (!m) continue;
-      const f = { gemini: "geminiKeys", sarvam: "sarvamKey", pico: "picoKey", picovoice: "picoKey", fish: "fishKeys" }[m[1]];
-      const text = (Array.isArray(val) ? val : [val]).map((x) => String(x == null ? "" : x).trim()).filter(Boolean).join("\n");
-      if (text) out[f] = out[f] ? out[f] + "\n" + text : text;
-    }
-    return out;
-  }
-  function applyRemoteKeys(keys) {
-    for (const k of KEY_FIELDS) {
-      if (!keys[k] || keys[k] === S[k]) continue;
-      S[k] = keys[k];
-      try { refreshInput(k); } catch {}
-      if (HOOKS[k]) HOOKS[k](S[k]);
-    }
-  }
-  async function loadRemoteKeys() {
-    keysStatus("Loading keys from GitHub…");
-    try {
-      const res = await fetchWithTimeout(KEYS_URL, { cache: "no-store" }, 8000);
-      if (!res.ok) throw new Error("HTTP " + res.status + (res.status === 404 ? " (file not found, or the repo is private)" : ""));
-      const keys = normalizeRemoteKeys(await res.json());
-      const names = Object.keys(keys);
-      if (!names.length) throw new Error("apis.json has no recognised keys");
-      store.set("remoteKeysCache", keys);
-      applyRemoteKeys(keys);
-      keysStatus("Loaded from GitHub: " + names.join(", ") + ".", "good");
-    } catch (err) {
-      console.warn("Loading keys failed:", err);
-      const cached = store.get("remoteKeysCache", null);
-      keysStatus("Couldn't load keys from GitHub: " + (err.message || err) + (cached ? ". Using the keys saved from last time." : ". Add keys by hand in the sections below."), "bad");
-    }
-  }
-  loadRemoteKeys();
-
   // ===== MUSIC (Wave) =====
 const WAVE_API = "https://waveapi.arnavbansal252.workers.dev";
 const mp = new Audio();
