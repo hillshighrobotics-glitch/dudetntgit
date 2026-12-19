@@ -748,6 +748,27 @@ Keep spoken replies short and natural: one or two sentences, no lists, no emojis
   document.addEventListener("pointerdown", ensureAudio);
   document.addEventListener("keydown", ensureAudio);
 
+  // iPhone/iPad (incl. Chrome on iOS, which is WebKit): audio.play() is only allowed after the page has
+  // "unlocked" an <audio> element during a tap, and Web Audio is silenced by the ring/silent switch.
+  // So on iOS we reuse ONE <audio> element, unlock it on the first tap, and don't route it through Web Audio.
+  const IS_IOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  const SILENT_WAV = "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQAAAAA=";
+  let sharedAudio = null, audioUnlocked = false;
+  function unlockAudioElement() {
+    if (audioUnlocked) return;
+    try {
+      sharedAudio = sharedAudio || new Audio();
+      sharedAudio.setAttribute("playsinline", "");
+      sharedAudio.src = SILENT_WAV;
+      const p = sharedAudio.play();
+      if (p && p.then) p.then(() => { audioUnlocked = true; sharedAudio.pause(); }).catch(() => {});
+      else audioUnlocked = true;
+    } catch {}
+  }
+  document.addEventListener("touchend", unlockAudioElement, { passive: true });
+  document.addEventListener("pointerdown", unlockAudioElement);
+  document.addEventListener("click", unlockAudioElement);
+
   function chime(up = true) {
     if (!S.chime) return;
     deafUntil = Date.now() + 500;
@@ -1378,11 +1399,14 @@ Keep spoken replies short and natural: one or two sentences, no lists, no emojis
   function playBlob(blob) {
     return new Promise((resolve, reject) => {
       const url = URL.createObjectURL(blob);
-      const audio = new Audio(url);
+      let audio;
+      if (IS_IOS) { audio = sharedAudio || (sharedAudio = new Audio()); audio.pause(); audio.src = url; }
+      else audio = new Audio(url);
+      audio.setAttribute("playsinline", "");
       audio.volume = S.volume;
       let analyser = null, data = null, finished = false;
       try {
-        if (audioCtx && audioCtx.state === "running") {
+        if (!IS_IOS && audioCtx && audioCtx.state === "running") {
           const src = audioCtx.createMediaElementSource(audio);
           analyser = audioCtx.createAnalyser(); analyser.fftSize = 512;
           src.connect(analyser); analyser.connect(audioCtx.destination);
@@ -1392,6 +1416,7 @@ Keep spoken replies short and natural: one or two sentences, no lists, no emojis
       const done = (err) => {
         if (finished) return; finished = true;
         mouthLevel = null; stopCurrentAudio = null; URL.revokeObjectURL(url);
+        if (IS_IOS) { audio.onended = null; audio.onerror = null; }
         err ? reject(err) : resolve();
       };
       stopCurrentAudio = () => { audio.pause(); done(); };
