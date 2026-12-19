@@ -6,6 +6,8 @@
   <meta name="theme-color" content="#2b1e18">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Sparky">
   <title>Sparky</title>
   <style>
     :root {
@@ -18,13 +20,14 @@
     }
     * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
     html, body {
-      margin: 0; height: 100%; overflow: hidden;
+      margin: 0; height: 100%; overflow: hidden; overscroll-behavior: none;
       background: var(--bg);
       font-family: "Nunito", "Segoe UI", system-ui, -apple-system, sans-serif;
       color: var(--cream);
       user-select: none; -webkit-user-select: none;
       touch-action: manipulation;
     }
+    html { height: -webkit-fill-available; }
     #face { position: fixed; inset: 0; width: 100%; height: 100%; display: block; cursor: pointer; }
 
     /* ---------- Top bar ---------- */
@@ -1404,6 +1407,8 @@ Keep spoken replies short and natural: one or two sentences, no lists, no emojis
       else audio = new Audio(url);
       audio.setAttribute("playsinline", "");
       audio.volume = S.volume;
+      // iPhone: while the mic is open, iOS uses the quiet "call" audio mode. Ask for full-volume playback mode while the robot talks.
+      try { if (navigator.audioSession) navigator.audioSession.type = "playback"; } catch {}
       let analyser = null, data = null, finished = false;
       try {
         if (!IS_IOS && audioCtx && audioCtx.state === "running") {
@@ -1417,6 +1422,7 @@ Keep spoken replies short and natural: one or two sentences, no lists, no emojis
         if (finished) return; finished = true;
         mouthLevel = null; stopCurrentAudio = null; URL.revokeObjectURL(url);
         if (IS_IOS) { audio.onended = null; audio.onerror = null; }
+        try { if (navigator.audioSession) navigator.audioSession.type = "auto"; } catch {}
         err ? reject(err) : resolve();
       };
       stopCurrentAudio = () => { audio.pause(); done(); };
@@ -3008,6 +3014,10 @@ When asked to move, turn, spin, dance, come here or back up, call move_robot wit
 Use the remember tool to save lasting facts worth keeping (the person's name, preferences, people, routines). Never save passwords or small talk.`;
       if (S.memInPrompt) s += `\nYOUR SAVED NOTES (${notes.length}):\n${notesText()}`;
     }
+        s += `
+You can also play music with the music tool. For "play something", call music with cmd "play" and a query (song and/or artist). It starts the top result and returns a numbered list; if another result fits better (right song, right artist, not a cover or remix unless asked), call music again with cmd "pick" and that index. Other cmds: search, queue, pause, resume, stop, next, prev, volume_up, volume_down, volume (value 0-100), shuffle, repeat, nowplaying.
+For anything combined or unusual, call run_command with a JSON string in the robot's normal format, e.g. {"action":"move","steps":[{"dir":"L","time":2000}],"emotion":"happy"} or {"action":"music","cmd":"pause"} or {"action":"connect","what":"bluetooth"}. It also accepts "remember" and "forget". Keep spoken replies short, and say what you are doing while you do it.`;
+    if (S.memOn) s += `\nUse the forget tool to delete a saved note (a few words from it).`;
     return s;
   }
 
@@ -3029,6 +3039,26 @@ Use the remember tool to save lasting facts worth keeping (the person's name, pr
       name: "remember",
       description: "Save a short lasting note about the person (name, preferences, routines).",
       parameters: { type: "OBJECT", properties: { note: { type: "STRING", description: "the short note" } }, required: ["note"] }
+    });
+        decls.push({
+      name: "music",
+      description: "Control music. cmd: play (query = song/artist; starts top result and returns a numbered list), search, pick (index from last list), queue (query), pause, resume, stop, next, prev, volume_up, volume_down, volume (value 0-100), shuffle (value on/off), repeat, nowplaying.",
+      parameters: { type: "OBJECT", properties: {
+        cmd: { type: "STRING", description: "the music command" },
+        query: { type: "STRING", description: "song or artist, for play/search/queue" },
+        index: { type: "INTEGER", description: "1-based result number, for pick" },
+        value: { type: "STRING", description: "for volume (0-100) or shuffle (on/off)" }
+      }, required: ["cmd"] }
+    });
+    decls.push({
+      name: "run_command",
+      description: "Run any robot command as a JSON object string in the robot's normal format, e.g. {\"action\":\"move\",\"steps\":[{\"dir\":\"F\",\"time\":1500}],\"emotion\":\"happy\"}, {\"action\":\"music\",\"cmd\":\"pause\"}, {\"action\":\"connect\",\"what\":\"mic\"}. Optional keys: emotion, remember, forget.",
+      parameters: { type: "OBJECT", properties: { json: { type: "STRING", description: "the JSON object as a string" } }, required: ["json"] }
+    });
+    if (S.memOn) decls.push({
+      name: "forget",
+      description: "Delete a saved note that contains these words.",
+      parameters: { type: "OBJECT", properties: { text: { type: "STRING" } }, required: ["text"] }
     });
     return decls;
   }
@@ -3216,9 +3246,39 @@ Use the remember tool to save lasting facts worth keeping (the person's name, pr
     if (a) logChat("robot", a);
   }
 
-  function liveToolCall(calls) {
-    const responses = [];
-    for (const c of calls) {
+  async function liveMusic(a) {
+    const c = String(a.cmd || "").toLowerCase();
+    const note = await musicDo(a);
+    if ((c === "play" || c === "search") && M.results.length) {
+      return note + "\nResults:\n" + M.results.map((r, i) => (i + 1) + ". " + mLabel(r)).join("\n") +
+        (c === "play" ? "\nThe first one is already playing. If another fits better, call music with cmd pick and its index."
+                      : "\nCall music with cmd pick and the best index.");
+    }
+    return note;
+  }
+
+  async function liveRunJson(src) {
+    const text = typeof src === "string" ? src : JSON.stringify(src);
+    const plan = buildPlan(extractJsonObjects(text), text);
+    const out = [];
+    if (S.memOn) {
+      plan.forget.forEach((q) => { if (forgetNote(q)) out.push("forgot a note"); });
+      plan.remember.forEach((n) => { if (saveNote(n)) out.push("saved a note"); });
+    }
+    if (plan.emotion !== "neutral") { liveEmoUntil = performance.now() + 3500; setExpression(plan.emotion, 3500); }
+    if (plan.steps.length) {
+      if (S.liveMoves) { runSteps(plan.steps); out.push("moving"); } else out.push("movement is turned off in settings");
+    }
+    if (plan.connect) {
+      const w = /mic/.test(plan.connect) ? "mic" : /blue|ble/.test(plan.connect) ? "bluetooth" : /usb|serial/.test(plan.connect) ? "usb" : "";
+      if (w) out.push(await requestConnect(w, false));
+    }
+    for (const mo of plan.music) out.push(await liveMusic(mo));
+    return out.join(" ") || "ok";
+  }
+
+  async function liveToolCall(calls) {
+    const responses = await Promise.all(calls.map(async (c) => {
       const a = c.args || {};
       let result = "ok";
       try {
@@ -3231,10 +3291,16 @@ Use the remember tool to save lasting facts worth keeping (the person's name, pr
           if (steps.length) runSteps(steps); else result = "no valid steps";
         } else if (c.name === "remember" && S.memOn) {
           result = saveNote(a.note) ? "saved" : "already known";
+        } else if (c.name === "forget" && S.memOn) {
+          result = forgetNote(a.text) ? "forgotten" : "no matching note";
+        } else if (c.name === "music") {
+          result = await liveMusic(a);
+        } else if (c.name === "run_command") {
+          result = await liveRunJson(a.json);
         } else result = "not available";
       } catch (err) { result = "error: " + err.message; }
-      responses.push({ id: c.id, name: c.name, response: { result } });
-    }
+      return { id: c.id, name: c.name, response: { result } };
+    }));
     liveSend({ toolResponse: { functionResponses: responses } });
   }
 
