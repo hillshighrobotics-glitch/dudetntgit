@@ -388,6 +388,7 @@ Keep spoken replies short and natural: one or two sentences, no lists, no emojis
     { k: "stepTime", label: "Default move time (ms)", type: "number", min: 100, max: 10000, step: 100, def: 1500 },
     { custom: `<div class="btns"><button class="pill soft" id="flipL">Flip left wheel (IN1/IN2)</button><button class="pill soft" id="flipR">Flip right wheel (IN3/IN4)</button><button class="pill soft" id="flipT">Swap left/right turning</button></div><div class="status" id="flipStatus">Press W/S. If a wheel spins the wrong way, flip it here. The robot remembers.</div>` },
     { k: "keyStyle", label: "Keyboard style", help: "Normal: W/S drive, A/D spin sideways on the spot, W+A / W+D arc. Tank: A = left wheel, D = right wheel, W = A + D, Q/E reverse one wheel. Hold any keys together.", type: "select", def: "normal", options: [["normal", "Normal (A/D spin sideways)"], ["tank", "Tank (W = A + D)"]] },
+    { custom: `<p class="small">LED brightness</p><input type="range" id="ledRange" min="0" max="255" value="0"><div class="btns"><button class="pill soft" data-led="ON">LED on</button><button class="pill soft" data-led="OFF">LED off</button><button class="pill soft" data-led="BLINK">Blink</button></div><input type="number" id="ledMs" value="500" min="20" aria-label="Blink time in ms">` },
     { k: "ledCodes", label: "LED direction codes", help: "ESP32 LED on D2: 1 blink = forward, 2 = backward, 3 = left, 4 = right, long blink = stop. Off = one blink per new move.", type: "toggle", def: false },
     { k: "maxStep", label: "Longest allowed move (ms)", type: "number", min: 500, max: 30000, step: 500, def: 10000 },
     { custom: `<p class="small">Say or type a chain: <b>"move f for 1, r for 3, b for 2"</b>. F forward, B back, L / R turn, numbers are seconds. It runs instantly without the AI.</p>` },
@@ -1077,6 +1078,37 @@ Keep spoken replies short and natural: one or two sentences, no lists, no emojis
     tick();
   }
 
+  // ---- LED patch ----
+  var ledBase = "OFF", ledSent = null, ledHearUntil = 0, ledBusy = false;
+  var ledSession = false, ledWasActive = false, ledWasLive = false;
+  function ledBye(t) { if (/\b(bye|good ?bye)\b/i.test(t)) ledSession = false; }
+  function ledHeard() { ledHearUntil = Date.now() + 700; }
+  function ledSet(v) {
+    const m = String(v).trim().toUpperCase().replace(/^LED\s*:?\s*/, "").replace(/\s+/g, "").match(/^(ON|OFF|BLINK:?(\d+)|\d{1,3})$/);
+    if (!m) return false;
+    ledBase = m[2] ? "BLINK:" + Math.max(20, Number(m[2])) : /^\d/.test(m[1]) ? String(Math.min(255, Number(m[1]))) : m[1];
+    ledSession = false;   // any LED command ends the session hold
+    ledSent = null;
+    return true;
+  }
+  setInterval(async () => {
+    const active = liveOn || listening();
+    if (active && !ledWasActive) ledSession = true;
+    if (ledWasLive && !liveOn) ledSession = false;   // Gemini mode was closed
+    ledWasActive = active; ledWasLive = liveOn;
+    if (ledBusy) return;
+    if ((S.conn === "usb" && !writer) || (S.conn === "ble" && !bleRx)) { ledSent = null; return; }
+    const want = ledSession || audible || liveSources.length ? "ON" : Date.now() < ledHearUntil ? "FADE" : ledBase;
+    if (want === ledSent) return;
+    ledBusy = true;
+    try { if (await sendCommand("LED:" + want)) ledSent = want; } finally { ledBusy = false; }
+  }, 50);
+  document.addEventListener("input", (e) => { if (e.target.id === "ledRange") ledSet(e.target.value); });
+  document.addEventListener("click", (e) => {
+    const b = e.target.closest("[data-led]");
+    if (b) ledSet(b.dataset.led === "BLINK" ? "BLINK:" + (document.getElementById("ledMs").value || 500) : b.dataset.led);
+  });
+
   async function sendCommand(cmd) {
     if ((cmd.startsWith("MOVE:") || cmd.startsWith("DRV:")) && cmd.split(":").length < 5) cmd += ":" + (S.ledCodes ? 1 : 0);   // 5th field tells the ESP32 how to blink D2
     if (S.conn === "usb") {
@@ -1113,8 +1145,9 @@ Keep spoken replies short and natural: one or two sentences, no lists, no emojis
 
   function normalizeStep(s) {
     if (!s || typeof s !== "object") return null;
-    const dir = String(s.dir ?? s.direction ?? "").trim().toUpperCase().charAt(0);
-    if (!["F", "B", "L", "R", "S"].includes(dir)) return null;
+    const raw = String(s.dir ?? s.direction ?? "").toUpperCase().replace(/[^A-Z]/g, "");   // back-turn patch
+    const dir = /^(BL|BACKL|BACKWARDL|BACKWARDSL|E$)/.test(raw) ? "E" : /^(BR|BACKR|BACKWARDR|BACKWARDSR|Q$)/.test(raw) ? "Q" : raw.charAt(0);
+    if (!["F", "B", "L", "R", "S", "Q", "E"].includes(dir)) return null;
     if (dir === "S") return { dir: "S", speed: 0, time: 0 };
     return { dir, speed: clamp(s.speed, 100, 255, S.driveSpeed), time: clamp(s.time ?? s.duration, 0, S.maxStep, S.stepTime) };
   }
@@ -1128,7 +1161,7 @@ Keep spoken replies short and natural: one or two sentences, no lists, no emojis
       let time = s.time;
       if (s.dir !== "S" && time === 0 && i < steps.length - 1) time = S.stepTime;
       lookToward(s.dir, s.dir === "S" ? 400 : (time || 60000));
-      if (!(await sendCommand(`MOVE:${s.dir}:${s.speed}:${time}`))) break;
+      if (!(await sendCommand(s.dir === "E" ? `DRV:-${s.speed}:0:${time}` : s.dir === "Q" ? `DRV:0:-${s.speed}:${time}` : s.dir === "L" ? `DRV:0:${s.speed}:${time}` : s.dir === "R" ? `DRV:${s.speed}:0:${time}` : `MOVE:${s.dir}:${s.speed}:${time}`))) break;
       if (s.dir === "S" || time === 0) continue;
       await sleep(time + 60);
     }
@@ -1160,7 +1193,7 @@ Keep spoken replies short and natural: one or two sentences, no lists, no emojis
   // Each key adds its [left wheel, right wheel] push; every key held at the same time is added together.
   const KEYMAPS = {
     tank:   { W: [1, 1], S: [-1, -1], A: [1, 0], D: [0, 1], Q: [-1, 0], E: [0, -1] },   // W = A + D
-    normal: { W: [1, 1], S: [-1, -1], A: [-1, 1], D: [1, -1] }
+    normal: { W: [1, 1], S: [-1, -1], A: [1, 0], D: [0, 1] }
   };
   const keyMap = () => KEYMAPS[S.keyStyle] || KEYMAPS.normal;
   const heldKeys = new Set();
@@ -1176,15 +1209,7 @@ Keep spoken replies short and natural: one or two sentences, no lists, no emojis
   function applyKeys() {
     const map = keyMap();
     let l = 0, r = 0;
-    if (S.keyStyle === "tank") {
-      heldKeys.forEach((k) => { if (map[k]) { l += map[k][0]; r += map[k][1]; } });
-    } else {                                         // throttle (W/S) + steering (A/D)
-      const t = (heldKeys.has("W") ? 1 : 0) - (heldKeys.has("S") ? 1 : 0);
-      const st = (heldKeys.has("D") ? 1 : 0) - (heldKeys.has("A") ? 1 : 0);
-      if (t && st) { l = t + 0.5 * st; r = t - 0.5 * st; }   // driving + steering = smooth arc
-      else if (t) { l = r = t; }
-      else { l = st; r = -st; }                              // A/D alone = spin sideways
-    }
+    heldKeys.forEach((k) => { if (map[k]) { l += map[k][0]; r += map[k][1]; } });
     const m = Math.max(1, Math.abs(l), Math.abs(r));
     l /= m; r /= m;                                  // keep within full speed; W + A gives a smooth arc
     if (!l && !r) stopManual(); else startManualMix(l, r);
@@ -1713,6 +1738,7 @@ class SarvamRecognition {
       if (preFlush) { preFlush = false; pre = []; loud = quiet = 0; }       // a wake word just fired: drop the wake word itself
 
       const isLoud = rms > Math.max(0.018, floor * (Number(S.jumpRatio) || 3));
+      if (isLoud) ledHeard();
       if (!seg) {
         if (!isLoud) floor = floor * 0.95 + rms * 0.05;       // learn the room's background level
         pre.push(data); if (pre.length > 6) pre.shift();       // keep a little audio from just before you spoke
@@ -2339,6 +2365,8 @@ MEMORY: you can keep notes that survive restarts.
   }
 
   function tryLocalCommand(text, ambient) {
+    ledBye(text);
+    if (/^\s*led\b/i.test(text) && ledSet(text.replace(/[.!]+\s*$/, ""))) { showHeard(text); logChat("user", text); return true; }
     if (!ambient && cardLive()) {            // "full screen", "make it bigger" / "exit full screen"
       const t = text.trim().toLowerCase().replace(/[.!?,]+/g, " ").replace(/\s+/g, " ").trim();
       const on = /^(?:please )?(?:make it |go |put it |show it |show that )?(?:in )?(?:full ?screen|bigger|fill the screen|maximi[sz]e)(?: please| it| that| mode)?$/.test(t);
@@ -2401,7 +2429,10 @@ MEMORY: you can keep notes that survive restarts.
       return true;
     }
     // 2) a chain of moves
-    const chain = parseMoveChain(text);
+    const bt = /^\s*(?:please )?(?:(?:move|go|turn|drive) )?back(?:wards?)?(?: and| to the| to your)? (left|right)(?: for (\d+(?:\.\d+)?) ?(?:s|sec|seconds?))?(?: please)?[.!]*\s*$/i.exec(text);
+    const backWords = /\bback(?:wards?)?(?: and| to the| to your)? (?:left|right)\b/i.test(text);
+    const one = bt && normalizeStep({ dir: "back " + bt[1], time: bt[2] ? bt[2] * 1000 : S.stepTime });
+    const chain = one ? { steps: [one], desc: "back " + bt[1].toLowerCase() } : backWords ? null : parseMoveChain(text);   // other phrasings go to the AI
     if (chain) {
       showHeard(text); logChat("user", text); markActive();
       const reply = "Okay: " + chain.desc + ".";
@@ -2438,10 +2469,11 @@ TODAY: It is ${when}. Your training data stops before today, so events from the 
 
 REPLY FORMAT (always follow, it controls your face and wheels):
 Respond with exactly ONE JSON object and nothing else. No markdown, no code fences.
+To control your LED: {"action":"led","value":"128","reply":"Done."} where value is 0-255, ON, OFF or BLINK:milliseconds.
 For talking: {"action":"chat","reply":"what you say out loud","emotion":"happy"}
 When asked to move, turn, spin, dance, come, back up or stop: {"action":"move","steps":[{"dir":"F","speed":${S.driveSpeed},"time":${S.stepTime}}],"reply":"On my way!","emotion":"happy"}
 - "emotion" is one of: ${EMOTIONS.join(", ")}. Pick the one that fits what you say.
-- "steps" run in order. "dir": F forward, B backward, L turn left, R turn right, S stop.
+- "steps" run in order. "dir": F forward, B backward, L turn left, R turn right, BL back left, BR back right, S stop.
 - "speed": 120-255 (default ${S.driveSpeed}), 0 for S. "time": milliseconds 100-${S.maxStep} (default ${S.stepTime}), 0 for S.
 - A full spin is about 2000 ms of L or R. A dance is a few short alternating L, R, F, B steps.
 - Words like "die", "halt" or "freeze" mean stop.${extraPrompt()}${ambientPrompt()}`;
@@ -2730,6 +2762,7 @@ If it was not for you, reply with exactly {"action":"ignore"} and nothing else. 
       if (o.action === "show") plan.show.push(o);
       if (o.action === "image" && String(o.prompt || o.description || "").trim()) plan.image.push({ prompt: String(o.prompt || o.description).trim(), topic: String(o.topic || "").trim(), source: String(o.source || "").toLowerCase(), full: !!(o.full || o.fullscreen) });
       if (o.action === "ignore") plan.ignore = true;
+      if (o.action === "led") ledSet(o.value);
       if (o.action === "connect" && o.what) plan.connect = String(o.what).toLowerCase();
     }
     if (plan.ignore && !replies.length && !plan.steps.length) return plan;
@@ -3154,7 +3187,7 @@ Use the remember tool to save lasting facts worth keeping (the person's name, pr
     }
         s += `
 You can also play music with the music tool. For "play something", call music with cmd "play" and a query (song and/or artist). It starts the top result and returns a numbered list; if another result fits better (right song, right artist, not a cover or remix unless asked), call music again with cmd "pick" and that index. Other cmds: search, queue, pause, resume, stop, next, prev, volume_up, volume_down, volume (value 0-100), shuffle, repeat, nowplaying.
-For anything combined or unusual, call run_command with a JSON string in the robot's normal format, e.g. {"action":"move","steps":[{"dir":"L","time":2000}],"emotion":"happy"} or {"action":"music","cmd":"pause"} or {"action":"connect","what":"bluetooth"}. It also accepts "remember" and "forget". Keep spoken replies short, and say what you are doing while you do it.`;
+For your LED, call run_command with {"action":"led","value":"0-255, ON, OFF or BLINK:ms"}. For anything combined or unusual, call run_command with a JSON string in the robot's normal format, e.g. {"action":"move","steps":[{"dir":"L","time":2000}],"emotion":"happy"} or {"action":"music","cmd":"pause"} or {"action":"connect","what":"bluetooth"}. It also accepts "remember" and "forget". Keep spoken replies short, and say what you are doing while you do it.`;
     if (S.linkOn && S.linkRole === "robot") s += `\nUse the show_on_screen tool to put text, lists, images or YouTube videos on the big screen (type "clear" closes it). Only give image or video links you are sure are real. Keep what you say out loud short, the screen has the details.`;
     if (S.imgOn) s += `\nYou can draw pictures. When asked to draw, make, create or generate a picture or image, say something very short like "Okay, drawing it" and call generate_image with a clear, detailed prompt. It comes back when the picture is ready. If the person wants a real photo of a real place, animal, person or thing, pass source wikipedia and topic set to the exact English Wikipedia article title (the real title, not a nickname or abbreviation, e.g. Intercept theorem for BPT). If drawing fails it falls back to a Wikipedia picture by itself, then say so, for example here is what I found on Wikipedia.` + (S.linkOn && S.linkRole === "robot" ? ` If it says the picture is waiting, ask the person out loud whether they want to see it on this screen or on the display, then call show_image with where = screen, display or both (or cancel if they don't want it).` : ` It is shown on the screen automatically.`);
     s += `\nTo show a graph or chart on the screen call show_chart (kind bar, line or pie; labels and values, or series for several lines). Use only numbers the person gave you or that you are sure are real, never invent data. To show a cartesian plane with functions, points, segments or polygons call show_plane (write functions with x, + - * / ^ ( ), pi, e, sin, cos, tan, sqrt, abs, ln, log, exp, and choose ranges that show the interesting part). Pictures, graphs and planes can fill the whole screen: set fullscreen true for big or detailed ones or when asked, and call card_fullscreen with on true or false to change a card that is already up.`;
@@ -3172,7 +3205,7 @@ For anything combined or unusual, call run_command with a JSON string in the rob
       name: "move_robot",
       description: "Drive the robot's wheels. Steps run in order.",
       parameters: { type: "OBJECT", properties: { steps: { type: "ARRAY", items: { type: "OBJECT", properties: {
-        dir: { type: "STRING", description: "F forward, B backward, L turn left, R turn right, S stop" },
+        dir: { type: "STRING", description: "F forward, B backward, L turn left, R turn right, BL back left, BR back right, S stop" },
         time: { type: "INTEGER", description: "how long in milliseconds (100 to " + S.maxStep + ")" }
       }, required: ["dir"] } } }, required: ["steps"] }
     });
@@ -3369,6 +3402,7 @@ For anything combined or unusual, call run_command with a JSON string in the rob
     liveProc.onaudioprocess = (ev) => {
       if (!liveReady || !liveWs || liveWs.readyState !== WebSocket.OPEN) return;
       const input = ev.inputBuffer.getChannelData(0);
+      if (!liveSources.length && Math.sqrt(input.reduce((a, x) => a + x * x, 0) / input.length) > 0.03) ledHeard();
       const pcm = liveDown(input, liveCtx.sampleRate, 16000);
       const bytes = new Uint8Array(pcm.length * 2);
       const view = new DataView(bytes.buffer);
@@ -3538,7 +3572,7 @@ For anything combined or unusual, call run_command with a JSON string in the rob
     if (!c) return;
     if (c.interrupted) { liveStopPlayback(); liveFlush(); }
     if (c.inputTranscription && c.inputTranscription.text) {
-      liveUserBuf += c.inputTranscription.text;
+      liveUserBuf += c.inputTranscription.text; ledBye(liveUserBuf);
       showHeard(liveUserBuf.trim(), true);
     }
     if (c.outputTranscription && c.outputTranscription.text) {
