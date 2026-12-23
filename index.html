@@ -194,6 +194,11 @@
   #card.full iframe{height:80vh;aspect-ratio:auto}
   #card .x{position:absolute;top:12px;right:14px;border:none;background:var(--peach);color:var(--cocoa);width:34px;height:34px;border-radius:50%;font-size:16px;cursor:pointer}
 </style>
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="theme-color" content="#000000">
+<meta name="mobile-web-app-capable" content="yes">
+<link rel="apple-touch-icon" href="icon-192.png">
+<script>if ("serviceWorker" in navigator && location.protocol !== "file:") navigator.serviceWorker.register("sw.js");</script>
 </head>
 <body>
   <canvas id="face"></canvas>
@@ -1184,6 +1189,7 @@ Keep spoken replies short and natural: one or two sentences, no lists, no emojis
     sendCommand("MOVE:S:0:0");
   }
   function emergencyStop() {
+    chainId++;
     runToken++; capEpoch++; manualDir = null; heldKeys.clear(); held6.clear(); gpCmd = ""; gpActive = false;
     document.querySelectorAll(".pad button").forEach((b) => b.classList.remove("held"));
     target.bounce = 0; lookOverrideUntil = 0;
@@ -2365,6 +2371,8 @@ MEMORY: you can keep notes that survive restarts.
   }
 
   function tryLocalCommand(text, ambient) {
+    if (/\bthen\b|\bafter that\b/i.test(text) && !parseMoveChain(text)) return false;   // mixed chains go to the AI
+    if (lyCommand(text)) { showHeard(text); logChat("user", text); return true; }
     ledBye(text);
     if (/^\s*led\b/i.test(text) && ledSet(text.replace(/[.!]+\s*$/, ""))) { showHeard(text); logChat("user", text); return true; }
     if (!ambient && cardLive()) {            // "full screen", "make it bigger" / "exit full screen"
@@ -2470,6 +2478,8 @@ TODAY: It is ${when}. Your training data stops before today, so events from the 
 REPLY FORMAT (always follow, it controls your face and wheels):
 Respond with exactly ONE JSON object and nothing else. No markdown, no code fences.
 To control your LED: {"action":"led","value":"128","reply":"Done."} where value is 0-255, ON, OFF or BLINK:milliseconds.
+When asked for lyrics, never recite them: reply {"action":"lyrics","mode":"text|video|close","query":"song, or empty for the current one","reply":"Here."}.
+When asked to do several things in order, reply with one object: {"action":"chain","list":[action objects in order; also {"action":"wait","seconds":2} and {"action":"say","text":"..."}; movement is {"steps":[...]}]} plus a short "reply".
 For talking: {"action":"chat","reply":"what you say out loud","emotion":"happy"}
 When asked to move, turn, spin, dance, come, back up or stop: {"action":"move","steps":[{"dir":"F","speed":${S.driveSpeed},"time":${S.stepTime}}],"reply":"On my way!","emotion":"happy"}
 - "emotion" is one of: ${EMOTIONS.join(", ")}. Pick the one that fits what you say.
@@ -2743,6 +2753,26 @@ If it was not for you, reply with exactly {"action":"ignore"} and nothing else. 
     throw new Error(errors[errors.length - 1] || "no AI configured");
   }
 
+  // ---- chain patch ----
+  var chainId = 0;
+  async function runChain(list) {
+    const id = ++chainId;
+    for (const o of list.slice(0, 20)) {
+      if (id !== chainId) return;
+      if (!o || o.action === "chain") continue;
+      try {
+        if (o.action === "wait") { for (let n = Math.min(300, Number(o.seconds) || 1) * 10; n > 0 && id === chainId; n--) await sleep(100); continue; }
+        if (o.action === "say") { if (!liveOn) await speak(String(o.text || "")); continue; }
+        const p = buildPlan([o], "");   // LED and lyrics actions run here
+        if (p.steps.length && (!liveOn || S.liveMoves)) await runSteps(p.steps);
+        for (const mo of p.music) await (liveOn ? liveMusic(mo) : musicDo(mo));
+        if (p.connect) await requestConnect(/mic/.test(p.connect) ? "mic" : /blue|ble/.test(p.connect) ? "bluetooth" : "usb", false);
+        p.show.forEach((x) => showCard(x));
+        if (p.image.length) await (liveOn ? imgLive(p.image[0]) : imgFromAI(p.image[0]));
+      } catch (e) { console.warn("chain step:", e); }
+    }
+  }
+
   function buildPlan(objs, raw) {
     const plan = { reply: "", emotion: "neutral", steps: [], remember: [], forget: [], recall: false, connect: null, ignore: false, music: [], show: [], image: [] };
     if (!objs.length) { plan.reply = /[{}]|"(action|reply|steps)"/.test(raw || "") ? "Okay!" : (raw || "Hmm."); return plan; }
@@ -2762,6 +2792,8 @@ If it was not for you, reply with exactly {"action":"ignore"} and nothing else. 
       if (o.action === "show") plan.show.push(o);
       if (o.action === "image" && String(o.prompt || o.description || "").trim()) plan.image.push({ prompt: String(o.prompt || o.description).trim(), topic: String(o.topic || "").trim(), source: String(o.source || "").toLowerCase(), full: !!(o.full || o.fullscreen) });
       if (o.action === "ignore") plan.ignore = true;
+      if (o.action === "chain" && Array.isArray(o.list)) plan.chain = o.list;
+      if (o.action === "lyrics") { if (o.mode === "close") lyClose(); else lyOpen(o.mode, o.query); }
       if (o.action === "led") ledSet(o.value);
       if (o.action === "connect" && o.what) plan.connect = String(o.what).toLowerCase();
     }
@@ -2841,6 +2873,7 @@ If it was not for you, reply with exactly {"action":"ignore"} and nothing else. 
       setExpression(plan.emotion === "neutral" ? "speaking" : plan.emotion);
       if (plan.steps.length) runSteps(plan.steps);
       await speak(plan.reply);
+      if (plan.chain) runChain(plan.chain);
       if (!listening()) setExpression(plan.emotion, 2500);
     } catch (err) {
       dropTurn();
@@ -3187,7 +3220,7 @@ Use the remember tool to save lasting facts worth keeping (the person's name, pr
     }
         s += `
 You can also play music with the music tool. For "play something", call music with cmd "play" and a query (song and/or artist). It starts the top result and returns a numbered list; if another result fits better (right song, right artist, not a cover or remix unless asked), call music again with cmd "pick" and that index. Other cmds: search, queue, pause, resume, stop, next, prev, volume_up, volume_down, volume (value 0-100), shuffle, repeat, nowplaying.
-For your LED, call run_command with {"action":"led","value":"0-255, ON, OFF or BLINK:ms"}. For anything combined or unusual, call run_command with a JSON string in the robot's normal format, e.g. {"action":"move","steps":[{"dir":"L","time":2000}],"emotion":"happy"} or {"action":"music","cmd":"pause"} or {"action":"connect","what":"bluetooth"}. It also accepts "remember" and "forget". Keep spoken replies short, and say what you are doing while you do it.`;
+For your LED, call run_command with {"action":"led","value":"0-255, ON, OFF or BLINK:ms"}. For lyrics, never recite them; call run_command with {"action":"lyrics","mode":"text|video|close","query":""}. For several things in order, call run_command with {\"action\":\"chain\",\"list\":[action objects in order; also {\"action\":\"wait\",\"seconds\":2} and {\"action\":\"say\",\"text\":\"...\"}; movement is {\"steps\":[...]}]}. For anything combined or unusual, call run_command with a JSON string in the robot's normal format, e.g. {"action":"move","steps":[{"dir":"L","time":2000}],"emotion":"happy"} or {"action":"music","cmd":"pause"} or {"action":"connect","what":"bluetooth"}. It also accepts "remember" and "forget". Keep spoken replies short, and say what you are doing while you do it.`;
     if (S.linkOn && S.linkRole === "robot") s += `\nUse the show_on_screen tool to put text, lists, images or YouTube videos on the big screen (type "clear" closes it). Only give image or video links you are sure are real. Keep what you say out loud short, the screen has the details.`;
     if (S.imgOn) s += `\nYou can draw pictures. When asked to draw, make, create or generate a picture or image, say something very short like "Okay, drawing it" and call generate_image with a clear, detailed prompt. It comes back when the picture is ready. If the person wants a real photo of a real place, animal, person or thing, pass source wikipedia and topic set to the exact English Wikipedia article title (the real title, not a nickname or abbreviation, e.g. Intercept theorem for BPT). If drawing fails it falls back to a Wikipedia picture by itself, then say so, for example here is what I found on Wikipedia.` + (S.linkOn && S.linkRole === "robot" ? ` If it says the picture is waiting, ask the person out loud whether they want to see it on this screen or on the display, then call show_image with where = screen, display or both (or cancel if they don't want it).` : ` It is shown on the screen automatically.`);
     s += `\nTo show a graph or chart on the screen call show_chart (kind bar, line or pie; labels and values, or series for several lines). Use only numbers the person gave you or that you are sure are real, never invent data. To show a cartesian plane with functions, points, segments or polygons call show_plane (write functions with x, + - * / ^ ( ), pi, e, sin, cos, tan, sqrt, abs, ln, log, exp, and choose ranges that show the interesting part). Pictures, graphs and planes can fill the whole screen: set fullscreen true for big or detailed ones or when asked, and call card_fullscreen with on true or false to change a card that is already up.`;
@@ -3512,6 +3545,7 @@ For your LED, call run_command with {"action":"led","value":"0-255, ON, OFF or B
     for (const mo of plan.music) out.push(await liveMusic(mo));
     plan.show.forEach((o) => { showCard(o); out.push("shown"); });
     if (plan.image.length) out.push(await imgLive(plan.image[0]));
+    if (plan.chain) { runChain(plan.chain); out.push("running the chain"); }
     return out.join(" ") || "ok";
   }
 
@@ -4527,6 +4561,452 @@ setInterval(() => {
   try { d = !!(speaking || audible || listening() || liveOn); } catch (e) {}
   if (d !== M.ducked) { M.ducked = d; applyVol(); }
 }, 150);
+window.PetalGardenEngine = (() => {
+'use strict';
+const clamp=(x,a=0,b=1)=>Math.min(b,Math.max(a,x));
+const lerp=(a,b,t)=>a+(b-a)*t;
+const TAU=Math.PI*2;
+const easeInOut=t=>t<.5?4*t*t*t:1-Math.pow(-2*t+2,3)/2;
+const easeBack=t=>1+2.9*Math.pow(t-1,3)+1.9*Math.pow(t-1,2);
+function mulberry(a){return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}}
+function hash(s){let h=2166136261;for(let i=0;i<s.length;i++){h^=s.charCodeAt(i);h=Math.imul(h,16777619)}return h>>>0}
+const hexA=(h,a)=>{const n=parseInt(h.slice(1),16);return `rgba(${n>>16},${n>>8&255},${n&255},${a})`};
+const lum=h=>{const n=parseInt(h.slice(1),16);return(0.299*(n>>16)+0.587*(n>>8&255)+0.114*(n&255))/255};
+
+
+const FONTS=[{family:'Instrument Serif',weight:400,label:'Instrument'}];
+const fontStr=(f,px)=>`${f.weight} ${px}px "${f.family}", serif`;
+const meas=document.createElement('canvas').getContext('2d');
+const maskCv=document.createElement('canvas');
+const maskCtx=maskCv.getContext('2d',{willReadFrequently:true});
+function normText(s){return s.replace(/\s+/g,' ').replace(/^ /,'').slice(0,36)}
+
+function splitTokens(tokens,k,wd){
+  const total=wd(tokens.map(t=>t.s).join(' '));
+  const lines=[];let cur=[];
+  tokens.forEach((t,i)=>{
+    cur.push(t);
+    const w=wd(cur.map(x=>x.s).join(' '));
+    if(w>=total/k*0.98&&lines.length<k-1&&i<tokens.length-1){lines.push(cur);cur=[]}
+  });
+  if(cur.length)lines.push(cur);
+  return lines;
+}
+
+function buildScene(text,f,W,H,seed){
+  const sc={W,H,text,f,lines:[],glyphs:[],vines:[],F:0,n:text.length,target:null};
+  const tokens=[];
+  text.replace(/\S+/g,(m,off)=>{tokens.push({s:m,off});return m});
+  if(!tokens.length){sc.F=Math.min(W*.2,H*.3);return sc}
+  const REF=100;meas.font=fontStr(f,REF);
+  const wd=s=>meas.measureText(s).width;
+  let best=null;
+  for(let k=1;k<=Math.min(5,tokens.length);k++){
+    const groups=splitTokens(tokens,k,wd);
+    const maxW=Math.max(...groups.map(g=>wd(g.map(t=>t.s).join(' '))));
+    const lh=.92;
+    const F=Math.min(W*.66/maxW*REF,H*.6/(groups.length*lh),H*.5);
+    if(!best||F>best.F*1.04)best={F,groups,lh};
+  }
+  const F=best.F,lh=best.lh*F,nl=best.groups.length;
+  sc.F=F;
+  best.groups.forEach((g,li)=>{
+    const str=g.map(t=>t.s).join(' ');
+    const w=wd(str)*F/REF,x0=(W-w)/2;
+    const baseline=H/2+(li-(nl-1)/2)*lh+.27*F;
+    const xs=[];
+    for(let j=0;j<=str.length;j++)xs.push(x0+wd(str.slice(0,j))*F/REF);
+    const line={str,off:g[0].off,x0,baseline,xs,w};
+    sc.lines.push(line);
+    for(let j=0;j<str.length;j++)if(str[j]!==' ')sc.glyphs.push({i:line.off+j,ch:str[j],x0:xs[j],x1:xs[j+1],line:li,baseline});
+  });
+
+  // glyph mask -> outline points
+  const ms=.55,mw=Math.max(8,Math.round(W*ms)),mh=Math.max(8,Math.round(H*ms));
+  maskCv.width=mw;maskCv.height=mh;
+  const mc=maskCtx;mc.setTransform(ms,0,0,ms,0,0);mc.clearRect(0,0,W,H);
+  mc.fillStyle='#000';mc.font=fontStr(f,F);mc.textBaseline='alphabetic';
+  sc.lines.forEach(l=>mc.fillText(l.str,l.x0,l.baseline));
+  const id=mc.getImageData(0,0,mw,mh).data;
+  const A=(x,y)=>(x<0||y<0||x>=mw||y>=mh)?0:id[(y*mw+x)*4+3];
+  const edges=sc.glyphs.map(()=>[]);
+  for(let y=3;y<mh-3;y+=2)for(let x=3;x<mw-3;x+=2){
+    if(A(x,y)<140)continue;
+    if(!(A(x+3,y)<60||A(x-3,y)<60||A(x,y+3)<60||A(x,y-3)<60))continue;
+    const wx=x/ms,wy=y/ms;
+    let gi=-1;
+    for(let k=0;k<sc.glyphs.length;k++){
+      const g=sc.glyphs[k];
+      if(wx>=g.x0-1&&wx<=g.x1+1&&wy>g.baseline-.85*F&&wy<g.baseline+.3*F){gi=k;break}
+    }
+    if(gi<0)continue;
+    let nx=0,ny=0;
+    for(let a=0;a<8;a++){const dx=Math.cos(a*Math.PI/4),dy=Math.sin(a*Math.PI/4);if(A(Math.round(x+dx*4),Math.round(y+dy*4))<60){nx+=dx;ny+=dy}}
+    edges[gi].push({x:wx,y:wy,a:(nx||ny)?Math.atan2(ny,nx):null});
+  }
+
+  sc.glyphs.forEach((g,gi)=>{
+    const E=edges[gi];if(!E.length)return;
+    const rng=mulberry(hash(seed+'|'+g.ch+'|'+g.i));
+    const nV=rng()<.55?2:1;
+    for(let k=0;k<nV;k++){
+      const e=E[Math.floor(rng()*E.length)];
+      const a=(e.a==null?rng()*TAU:e.a)+(rng()-.5)*1.1;
+      sc.vines.push(makeVine(rng,e.x,e.y,a,F*(.55+rng()*.95),F,W,H,g.i));
+    }
+    // flourishes at the ends of the word
+    const first=gi===0,last=gi===sc.glyphs.length-1;
+    if(first||last){
+      let e=E[0];
+      for(const q of E){if(first?q.x<e.x:q.x>e.x)e=q}
+      const a=(first?Math.PI:0)+(rng()-.5)*.9;
+      sc.vines.push(makeVine(rng,e.x,e.y,a,F*(1+rng()*.55),F,W,H,g.i));
+    }
+  });
+
+  // butterfly target: biggest front-layer flower
+  let bestR=0;
+  sc.vines.forEach(v=>v.flowers.forEach(fl=>{const r=fl.r*(v.layer===1?1.2:1);if(r>bestR){bestR=r;sc.target=fl}}));
+  return sc;
+}
+
+function makeVine(rng,x,y,ang,len,F,W,H,g){
+  const step=F*.016,n=Math.max(10,Math.round(len/step));
+  const f1=.05+rng()*.07,f2=.13+rng()*.09,p1=rng()*TAU,p2=rng()*TAU;
+  const curl=(rng()<.5?-1:1)*(.4+rng()*.8);
+  const pts=[{x,y}];let a=ang;
+  for(let i=1;i<=n;i++){
+    const s=i/n,px=pts[i-1].x,py=pts[i-1].y;
+    a+=Math.sin(i*f1+p1)*.055+Math.sin(i*f2+p2)*.028+curl*.012*(.3+1.4*s*s);
+    const mx=W*.05,my=H*.05;
+    if(px<mx||px>W-mx||py<my||py>H-my){
+      const ta=Math.atan2(H/2-py,W/2-px);let d=ta-a;d=Math.atan2(Math.sin(d),Math.cos(d));a+=d*.12;
+    }
+    pts.push({x:px+Math.cos(a)*step,y:py+Math.sin(a)*step});
+  }
+  const nrm=pts.map((p,i)=>{
+    const a=pts[Math.max(0,i-1)],b=pts[Math.min(n,i+1)];
+    const tx=b.x-a.x,ty=b.y-a.y,l=Math.hypot(tx,ty)||1;
+    return{x:-ty/l,y:tx/l};
+  });
+  const leaves=[];
+  for(let i=3;i<n-2;i+=4+Math.floor(rng()*4)){
+    const s=i/n,side=rng()<.5?1:-1,L=F*(.085+rng()*.06)*(1-.45*s);
+    leaves.push({i,s,rel:side*(.55+rng()*.5),L,w:.4+rng()*.15});
+    if(rng()<.38)leaves.push({i,s,rel:-side*(.55+rng()*.5),L:L*.85,w:.4+rng()*.15});
+  }
+  leaves.push({i:n,s:1,rel:0,L:F*.075,w:.45});
+  const flowers=[];
+  const mk=s=>({s,i:Math.round(s*n),r:F*(.062+rng()*.075),rot:rng()*TAU,
+    noise:Array.from({length:5+Math.floor(rng()*3)},()=>.86+rng()*.26),
+    c:rng()<.72?0:1,ph:rng(),turns:2+rng()*.8,dir:rng()<.5?1:-1});
+  if(rng()<.82)flowers.push(mk(.62+.38*rng()));
+  if(rng()<.32)flowers.push(mk(.3+.25*rng()));
+  return{g,layer:rng()<.42?0:1,pts,n,nrm,ph:rng()*TAU,delay:rng()*.5,gd:1.1+rng()*.9,d2:rng()*.22,w:F*.0095,leaves,flowers};
+}
+
+const tT=(i,N)=>.03+.45*(i/N);
+const tD=(i,N)=>.66+.22*((N-1-i)/N);
+function bloomCurve(l){
+  if(l<.08)return 0;
+  if(l<.3)return easeBack((l-.08)/.22);
+  if(l<.68)return 1;
+  if(l<.92)return 1-easeInOut((l-.68)/.24);
+  return 0;
+}
+function modeP(v,fr,sc){
+  if(fr.mode==='grow'){
+    const d=v.d2,u=fr.u;
+    return easeInOut(clamp((u-d)/.32))*(1-easeInOut(clamp((u-(.6+d*.6))/.24)));
+  }
+  if(fr.mode==='typed'){
+    const N=sc.n||1;
+    return easeInOut(clamp((fr.u-tT(v.g,N))/.14))*(1-easeInOut(clamp((fr.u-tD(v.g,N))/.07)));
+  }
+  return 1;
+}
+
+function blob(ctx,noise,r){
+  const n=noise.length,P=noise.map((k,i)=>{const a=i/n*TAU;return[Math.cos(a)*r*k*1.12,Math.sin(a)*r*k*1.12]});
+  const mid=(p,q)=>[(p[0]+q[0])/2,(p[1]+q[1])/2];
+  ctx.beginPath();
+  const m0=mid(P[n-1],P[0]);ctx.moveTo(m0[0],m0[1]);
+  for(let i=0;i<n;i++){const m=mid(P[i],P[(i+1)%n]);ctx.quadraticCurveTo(P[i][0],P[i][1],m[0],m[1])}
+  ctx.closePath();
+}
+function drawFlower(ctx,fl,x,y,k,pal,ang){
+  const r=fl.r*k;if(r<.8)return;
+  ctx.save();ctx.translate(x,y);ctx.rotate(fl.rot+ang*.3);
+  blob(ctx,fl.noise,r);ctx.fillStyle=pal.flower[fl.c];ctx.fill();
+  if(r>5){
+    ctx.save();ctx.rotate(.7);
+    blob(ctx,fl.noise.slice().reverse(),r*.66);ctx.fillStyle=pal.flower[1-fl.c];ctx.fill();
+    ctx.restore();
+    ctx.strokeStyle=pal.line;ctx.lineWidth=Math.max(.8,r*.07);ctx.lineCap='round';ctx.lineJoin='round';
+    ctx.beginPath();
+    for(let i=0;i<=34;i++){
+      const t=i/34,th=t*fl.turns*TAU*fl.dir,rr=r*.74*Math.pow(t,.85);
+      const px=Math.cos(th)*rr,py=Math.sin(th)*rr;
+      if(i===0)ctx.moveTo(px,py);else ctx.lineTo(px,py);
+    }
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+function drawLeaf(ctx,x,y,a,L,w,k,col){
+  ctx.save();ctx.translate(x,y);ctx.rotate(a);ctx.scale(k,k);
+  ctx.beginPath();ctx.moveTo(0,0);ctx.quadraticCurveTo(L*.45,-L*w,L,0);ctx.quadraticCurveTo(L*.45,L*w,0,0);
+  ctx.fillStyle=col;ctx.fill();ctx.restore();
+}
+function drawButterfly(ctx,x,y,th,S_,flap,pal){
+  ctx.save();ctx.translate(x,y);ctx.rotate(th);
+  ctx.fillStyle=pal.ink;
+  for(const sd of[1,-1]){
+    ctx.save();ctx.scale(sd*flap,1);
+    ctx.beginPath();ctx.moveTo(0,0);
+    ctx.bezierCurveTo(.3*S_,-1.1*S_,1.3*S_,-1.25*S_,1.1*S_,-.2*S_);
+    ctx.bezierCurveTo(1*S_,.2*S_,.4*S_,.1*S_,0,0);ctx.fill();
+    ctx.beginPath();ctx.moveTo(0,0);
+    ctx.bezierCurveTo(.7*S_,.1*S_,1*S_,.5*S_,.7*S_,.9*S_);
+    ctx.bezierCurveTo(.4*S_,1.1*S_,.1*S_,.6*S_,0,0);ctx.fill();
+    ctx.restore();
+  }
+  ctx.strokeStyle=pal.ink;ctx.lineWidth=S_*.12;ctx.lineCap='round';
+  ctx.beginPath();ctx.moveTo(0,-S_*.5);ctx.lineTo(0,S_*.6);ctx.stroke();
+  ctx.restore();
+}
+function bfPos(u,tx,ty,W,H,F){
+  const P0={x:-.08*W,y:.25*H},P2={x:1.08*W,y:.12*H};
+  if(u<.28){
+    const q=u/.28,e=easeInOut(q);
+    return{x:lerp(P0.x,tx,e)+Math.sin(q*9)*F*.12*(1-q),y:lerp(P0.y,ty,e)+Math.cos(q*7)*F*.1*(1-q)-Math.sin(q*Math.PI)*F*.15,fly:1};
+  }
+  if(u<.66)return{x:tx+Math.sin(u*30)*F*.004,y:ty+Math.sin(u*22)*F*.004,fly:0};
+  if(u<.94){
+    const q=(u-.66)/.28,e=q*q*(3-2*q);
+    return{x:lerp(tx,P2.x,e)+Math.sin(q*8)*F*.1*q,y:lerp(ty,P2.y,e)-Math.sin(q*Math.PI)*F*.2,fly:1};
+  }
+  return{x:P2.x,y:P2.y,fly:1};
+}
+
+function render(ctx,sc,pal,fr){
+  const{W,H,F}=sc,st=fr.static;
+  const popK=d=>easeBack(clamp((fr.now-fr.born-d*.35)/.45));
+  ctx.fillStyle=pal.bg;ctx.fillRect(0,0,W,H);
+
+  let vis=sc.n;
+  if(!st&&fr.mode==='typed'){vis=0;for(let i=0;i<sc.n;i++)if(fr.u>=tT(i,sc.n)&&fr.u<tD(i,sc.n))vis++}
+
+  let light=null;
+  if(!st&&fr.mode==='reach'){
+    light=fr.ptr||{x:W*(.5+.36*Math.cos(TAU*fr.u)),y:H*(.5+.22*Math.sin(2*TAU*fr.u))};
+    const g=ctx.createRadialGradient(light.x,light.y,0,light.x,light.y,F*.8);
+    g.addColorStop(0,hexA(pal.flower[0],.3));g.addColorStop(1,hexA(pal.flower[0],0));
+    ctx.fillStyle=g;ctx.fillRect(0,0,W,H);
+  }
+
+  const all=sc.vines.map(v=>({v,ghost:false,gp:1}));
+  for(const gh of fr.ghosts)all.push({v:gh.v,ghost:true,gp:gh.gp});
+
+  const items=[];
+  for(const it of all){
+    const v=it.v;let p;
+    if(st)p=1;
+    else{
+      const b=fr.bornOf(v.g);
+      const intro=(fr.noGrow||b<-1e8)?1:easeInOut(clamp((fr.now-b-v.delay*fr.dm)/v.gd));
+      p=intro*modeP(v,fr,sc);
+      if(it.ghost)p=Math.min(p,it.gp);
+    }
+    if(p<=.002)continue;
+    const n=v.n,mI=Math.min(n,Math.ceil(p*n)+1);
+    const xs=new Float32Array(mI+1),ys=new Float32Array(mI+1);
+    const amp=st?0:fr.sway*F;
+    for(let i=0;i<=mI;i++){
+      const s=i/n,pt=v.pts[i],nm=v.nrm[i];
+      let x=pt.x,y=pt.y;
+      if(!st){
+        let gx=0;
+        if(fr.mode==='gust'){gx=Math.exp(-Math.pow((x/W-(-.4+1.8*fr.u))/.16,2))}
+        const d=amp*Math.pow(s,1.2)*Math.sin(fr.phase+v.ph-s*2.6)*(1+2*gx);
+        x+=nm.x*d;y+=nm.y*d;
+        if(gx>0){x+=.36*F*Math.pow(s,1.3)*gx}
+        if(light){
+          const dx=light.x-x,dy=light.y-y,dist=Math.hypot(dx,dy)||1;
+          let w=Math.pow(s,1.6)*(.55*F)/(1+dist/(.35*W));w=Math.min(w,dist*.5);
+          x+=dx/dist*w;y+=dy/dist*w;
+        }
+      }
+      xs[i]=x;ys[i]=y;
+    }
+    items.push({v,p,xs,ys,mI,n});
+  }
+
+  const tanA=(it,i)=>{const a=Math.max(0,i-1),b=Math.min(it.mI,i+1);return Math.atan2(it.ys[b]-it.ys[a],it.xs[b]-it.xs[a])};
+  let tpos=null;
+
+  const drawStem=it=>{
+    const{v,p,xs,ys,n}=it;
+    const e=p*n,i0=Math.floor(e),fr_=e-i0;
+    const PX=[],PY=[],PW=[];
+    for(let i=0;i<=Math.min(i0,it.mI);i++){
+      PX.push(xs[i]);PY.push(ys[i]);
+      const s=i/n;PW.push(v.w*(1-.78*s)*(st?1:Math.min(1,.25+(e-i)/8)));
+    }
+    if(i0<n&&fr_>0&&i0+1<=it.mI){
+      PX.push(lerp(xs[i0],xs[i0+1],fr_));PY.push(lerp(ys[i0],ys[i0+1],fr_));PW.push(v.w*.2);
+    }
+    const c=PX.length;if(c<2)return;
+    const L=[],R=[];
+    for(let i=0;i<c;i++){
+      const a=Math.max(0,i-1),b=Math.min(c-1,i+1);
+      let tx=PX[b]-PX[a],ty=PY[b]-PY[a];const l=Math.hypot(tx,ty)||1;tx/=l;ty/=l;
+      const w=PW[i]/2;
+      L.push([PX[i]-ty*w,PY[i]+tx*w]);R.push([PX[i]+ty*w,PY[i]-tx*w]);
+    }
+    ctx.beginPath();ctx.moveTo(L[0][0],L[0][1]);
+    for(let i=1;i<c;i++)ctx.lineTo(L[i][0],L[i][1]);
+    for(let i=c-1;i>=0;i--)ctx.lineTo(R[i][0],R[i][1]);
+    ctx.closePath();ctx.fillStyle=pal.vine;ctx.fill();
+  };
+  const drawLeaves=it=>{
+    for(const lf of it.v.leaves){
+      if(it.p<=lf.s||lf.i>it.mI)continue;
+      const k=(fr.noGrow&&!st)?popK(lf.s*.5):easeBack(clamp((it.p-lf.s)/.14));
+      const a=tanA(it,lf.i)+lf.rel;
+      drawLeaf(ctx,it.xs[lf.i],it.ys[lf.i],a,lf.L,lf.w,k,pal.leaf);
+    }
+  };
+  const drawFlowers=it=>{
+    for(const fl of it.v.flowers){
+      if(it.p<=fl.s||fl.i>it.mI)continue;
+      const x=it.xs[fl.i],y=it.ys[fl.i];
+      let k=(fr.noGrow&&!st)?popK(fl.ph*.4):easeBack(clamp((it.p-fl.s)/.2));
+      if(!st){
+        switch(fr.mode){
+          case'scatter':k*=bloomCurve((fr.u+fl.ph+it.v.ph/TAU)%1);break;
+          case'breathe':case'visitor':k*=1+.04*Math.sin(fr.phase+fl.ph*TAU);break;
+          case'reach':if(light)k*=1+.45*Math.exp(-Math.pow(Math.hypot(x-light.x,y-light.y)/(.28*W),2));break;
+        }
+      }
+      drawFlower(ctx,fl,x,y,k,pal,tanA(it,fl.i));
+      if(fl===sc.target)tpos={x,y,r:fl.r*k};
+    }
+  };
+
+  ctx.globalAlpha=(fr.noGrow&&!st)?clamp((fr.now-fr.born)/.18):1;
+  for(let layer=0;layer<2;layer++){
+    const L=items.filter(it=>it.v.layer===layer);
+    L.forEach(drawStem);L.forEach(drawLeaves);L.forEach(drawFlowers);
+    if(layer===0){
+      ctx.fillStyle=pal.ink;ctx.font=fontStr(sc.f,F);ctx.textBaseline='alphabetic';ctx.textAlign='left';
+      for(const l of sc.lines){
+        const c=clamp(vis-l.off,0,l.str.length);
+        if(c>0)ctx.fillText(l.str.slice(0,c),l.x0,l.baseline);
+      }
+    }
+  }
+
+  ctx.globalAlpha=1;
+  // cursor
+  if(!st&&fr.cursor){
+    const on=((fr.now*1.8)%1)<.62||fr.now-S.lastType<.5;
+    if(on){
+      let cx=W/2,cb=H/2+.27*F;
+      if(sc.lines.length){
+        let li=0;for(let i=0;i<sc.lines.length;i++)if(sc.lines[i].off<Math.max(vis,1))li=i;
+        const l=sc.lines[li],c=clamp(vis-l.off,0,l.str.length);
+        cx=l.xs[c];cb=l.baseline;
+      }
+      ctx.fillStyle=pal.ink;ctx.fillRect(cx+F*.02,cb-.74*F,Math.max(2,F*.014),.86*F);
+    }
+  }
+
+  // butterfly
+  if(!st&&fr.mode==='visitor'&&tpos){
+    const tx=tpos.x,ty=tpos.y-tpos.r*.3,u=fr.u;
+    const P=bfPos(u,tx,ty,W,H,F),Q=bfPos(Math.min(.9999,u+.004),tx,ty,W,H,F);
+    const th=P.fly?Math.atan2(Q.x-P.x,-(Q.y-P.y)):.15;
+    const flap=P.fly?.15+.85*Math.abs(Math.cos(TAU*28*u)):.55+.45*Math.cos(TAU*2*u);
+    drawButterfly(ctx,P.x,P.y,th,F*.075,flap,pal);
+  }
+  if(light){
+    ctx.fillStyle=pal.ink;ctx.beginPath();ctx.arc(light.x,light.y,F*.022,0,TAU);ctx.fill();
+  }
+}
+
+
+return {buildScene,render,FONTS,hash};
+})();
+
+
+  // ---- lyrics patch ----
+  var LY = { box: null, mode: "text", id: "", lines: [], i: -2, at: 0, note: "", scene: null };
+  function lyEl(tag, css, text) { const e = document.createElement(tag); e.style.cssText = css; if (text) e.textContent = text; return e; }
+  function lyBuild() {
+    const font = lyEl("link", ""); font.rel = "stylesheet"; font.href = "https://fonts.googleapis.com/css2?family=Instrument+Serif&display=swap"; document.head.appendChild(font);
+    const box = lyEl("div", "position:fixed;inset:0;z-index:9999;display:none;flex-direction:column;background:#111;color:#fff;font-family:system-ui,sans-serif");
+    const bar = lyEl("div", "display:flex;gap:8px;padding:12px;align-items:center");
+    LY.title = lyEl("b", "flex:1;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis"); bar.appendChild(LY.title);
+    for (const [label, fn] of [["Text", () => lyMode("text")], ["Video", () => lyMode("video")], ["✕", lyClose]]) {
+      const b = lyEl("button", "border:0;border-radius:99px;padding:8px 14px;background:#333;color:#fff", label); b.onclick = fn; bar.appendChild(b);
+    }
+    LY.text = lyEl("div", "flex:1;overflow-y:auto;padding:30vh 24px;font-size:28px;font-weight:700;text-align:center");
+    LY.canvas = lyEl("canvas", "flex:1;min-height:0;width:100%;object-fit:contain;background:#0f2012"); LY.canvas.width = 1280; LY.canvas.height = 720;
+    box.append(bar, LY.text, LY.canvas); document.body.appendChild(box); LY.box = box;
+  }
+  function lyMode(m) { LY.mode = m; LY.text.style.display = m === "text" ? "block" : "none"; LY.canvas.style.display = m === "video" ? "block" : "none"; LY.i = -2; }
+  function lyClose() { if (LY.box) LY.box.style.display = "none"; }
+  async function lyLoad(t) {
+    const id = LY.id; LY.lines = []; LY.i = -2; LY.note = "Looking for lyrics…"; lyList();
+    try {
+      const r = await fetch("https://lrclib.net/api/search?track_name=" + encodeURIComponent(t.title.replace(/\s*[([].*$/, "")) + "&artist_name=" + encodeURIComponent(String(t.artist || "").split(",")[0]));
+      const list = await r.json(), hit = list.find((x) => x.syncedLyrics) || list.find((x) => x.plainLyrics);
+      if (id !== LY.id) return;
+      if (hit && hit.syncedLyrics) LY.lines = hit.syncedLyrics.split("\n").map((s) => s.match(/^\[(\d+):([\d.]+)\](.*)/)).filter((m) => m && m[3].trim()).map((m) => ({ time: m[1] * 60 + Number(m[2]), text: m[3].trim() }));
+      else if (hit) LY.lines = hit.plainLyrics.split("\n").filter((s) => s.trim()).map((text, i, a) => ({ time: i * (mp.duration || 180) / a.length, text }));
+      LY.note = LY.lines.length ? "" : "Lyrics not found.";
+    } catch { if (id !== LY.id) return; LY.note = "Couldn't load lyrics."; }
+    lyList();
+  }
+  function lyList() {
+    LY.i = -2; LY.text.textContent = LY.note;
+    for (const l of LY.lines) { const p = lyEl("p", "margin:0 0 22px;cursor:pointer", l.text); p.onclick = () => { mp.currentTime = l.time; }; LY.text.appendChild(p); }
+  }
+  function lyFrame(ms) {
+    if (!LY.box || LY.box.style.display === "none") return;
+    requestAnimationFrame(lyFrame);
+    const t = mTrack(), id = t ? t.url : "", now = ms / 1000;
+    if (id !== LY.id) { LY.id = id; LY.title.textContent = t ? t.title + " · " + t.artist : "Nothing playing"; if (t) lyLoad(t); else { LY.lines = []; LY.note = "Play a song first."; lyList(); } }
+    let i = -1; while (i + 1 < LY.lines.length && LY.lines[i + 1].time <= mp.currentTime + 0.15) i++;
+    if (i !== LY.i) {
+      LY.i = i; LY.at = now; LY.scene = null;
+      if (LY.mode === "text") [...LY.text.children].forEach((p, k) => { p.style.opacity = k === i ? 1 : 0.35; if (k === i) p.scrollIntoView({ block: "center", behavior: "smooth" }); });
+    }
+    if (LY.mode !== "video") return;
+    const E = window.PetalGardenEngine, line = (i >= 0 ? LY.lines[i].text : LY.note || (t && t.title) || "♪");
+    if (!LY.scene || LY.scene.key !== line) LY.scene = { key: line, s: E.buildScene(line, E.FONTS[0], 1280, 720, E.hash(line)) };
+    const el = now - LY.at;
+    E.render(LY.canvas.getContext("2d"), LY.scene.s, { bg: "#0f2012", ink: "#f4edd2", flower: ["#ff9a1f", "#ffb84a"], line: "#a04800", leaf: "#3fa34d", vine: "#3fa34d" },
+      { now, u: (el / 3) % 1, mode: "breathe", phase: Math.PI * 2 * el / 3, sway: 0.045, bornOf: () => -1e9, noGrow: true, born: LY.at, dm: 0, ghosts: [], ptr: null, cursor: false, static: false });
+  }
+  async function lyOpen(mode, query) {
+    if (!LY.box) lyBuild();
+    if (query) await musicDo({ cmd: "play", query });
+    const wasClosed = LY.box.style.display === "none";
+    LY.box.style.display = "flex"; LY.id = null;
+    lyMode(mode === "video" ? "video" : "text");
+    if (wasClosed) requestAnimationFrame(lyFrame);
+  }
+  function lyCommand(text) {
+    const s = String(text).trim().replace(/[.!?]+$/, "");
+    if (/^(close|hide|stop) (the )?lyrics$/i.test(s)) { lyClose(); return true; }
+    const m = s.match(/^(?:please )?(?:(?:show|open|display|play) )?(?:me )?(?:the )?(video )?lyrics(?: (?:in )?(text|video)(?: mode)?)?(?: (?:of|for|to) (.+?))?(?: (?:in )?(text|video)(?: mode)?)?$/i);
+    if (!m) return false;
+    lyOpen((m[1] ? "video" : m[2] || m[4] || "text").toLowerCase(), m[3]);
+    return true;
+  }
+
 async function musicDo(a) {
   const c = String(a.cmd || "").toLowerCase(), q = String(a.query || "").trim(), v = Number(a.value);
   switch (c) {
