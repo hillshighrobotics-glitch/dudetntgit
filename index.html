@@ -1114,7 +1114,22 @@ Keep spoken replies short and natural: one or two sentences, no lists, no emojis
     if (b) ledSet(b.dataset.led === "BLINK" ? "BLINK:" + (document.getElementById("ledMs").value || 500) : b.dataset.led);
   });
 
+  function reverseDirs(cmd) {
+    const p = cmd.split(":");
+    if (p[0] === "MOVE") {
+      p[1] = { F: "B", B: "F", L: "R", R: "L" }[p[1]] || p[1];
+    } else if (p[0] === "DRV") {
+      const l = Number(p[1]), r = Number(p[2]);
+      let a = -l, b = -r;
+      if (p[4] === "2") { a = -r; b = -l; }
+      else if ((l === 0 && r > 0) || (r === 0 && l > 0)) { a = r; b = l; }
+      p[1] = a || 0; p[2] = b || 0;
+    }
+    return p.join(":");
+  }
+
   async function sendCommand(cmd) {
+    cmd = reverseDirs(cmd);
     if ((cmd.startsWith("MOVE:") || cmd.startsWith("DRV:")) && cmd.split(":").length < 5) cmd += ":" + (S.ledCodes ? 1 : 0);   // 5th field tells the ESP32 how to blink D2
     if (S.conn === "usb") {
       if (!writer) { updateLink("USB not connected"); return false; }
